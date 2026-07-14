@@ -1,0 +1,106 @@
+/**
+ * Dashboard client logic:
+ *  - Starts/stops the camera + MJPEG feed
+ *  - Polls /dashboard/bill-status to keep the running bill live
+ *  - Updates the "current time" ticker
+ */
+(function () {
+    const cameraImage = document.getElementById("camera-image");
+    const cameraPlaceholder = document.getElementById("camera-placeholder");
+    const cameraStatus = document.getElementById("camera-status");
+    const startBtn = document.getElementById("start-scan-btn");
+    const stopBtn = document.getElementById("stop-scan-btn");
+    const timeEl = document.getElementById("current-time");
+
+    const CAMERA_FEED_URL = "/camera/feed";
+    const POLL_INTERVAL_MS = 1500;
+
+    function setCameraLive(isLive) {
+        if (isLive) {
+            cameraImage.src = CAMERA_FEED_URL + "?t=" + Date.now();
+            cameraImage.style.display = "block";
+            cameraPlaceholder.style.display = "none";
+            stopBtn.style.display = "inline-flex";
+            cameraStatus.textContent = "Live";
+            cameraStatus.classList.add("status-pill--live");
+        } else {
+            cameraImage.removeAttribute("src");
+            cameraImage.style.display = "none";
+            cameraPlaceholder.style.display = "flex";
+            stopBtn.style.display = "none";
+            cameraStatus.textContent = "Idle";
+            cameraStatus.classList.remove("status-pill--live");
+        }
+    }
+
+    async function startCamera() {
+        startBtn.disabled = true;
+        startBtn.textContent = "Starting...";
+        try {
+            const res = await fetch("/camera/start", { method: "POST" });
+            const data = await res.json();
+            if (data.success) {
+                setCameraLive(true);
+            } else {
+                alert(data.message || "Could not start the camera.");
+            }
+        } catch (err) {
+            alert("Network error while starting the camera.");
+        } finally {
+            startBtn.disabled = false;
+            startBtn.textContent = "Start Scan";
+        }
+    }
+
+    async function stopCamera() {
+        await fetch("/camera/stop", { method: "POST" });
+        setCameraLive(false);
+    }
+
+    async function pollBillStatus() {
+        try {
+            const res = await fetch("/dashboard/bill-status");
+            if (!res.ok) return;
+            const data = await res.json();
+
+            document.getElementById("stat-quantity").textContent = data.total_quantity;
+            document.getElementById("stat-unique").textContent = data.total_unique_products;
+            document.getElementById("stat-total").textContent = "Rs. " + data.grand_total.toFixed(2);
+
+            const tbody = document.getElementById("products-table-body");
+            if (data.items.length === 0) {
+                tbody.innerHTML = '<tr><td colspan="5" class="table__empty">No products detected yet — start scanning.</td></tr>';
+            } else {
+                tbody.innerHTML = data.items.map(function (item) {
+                    return "<tr>" +
+                        "<td>" + item.product_name + "</td>" +
+                        "<td>" + item.quantity + "</td>" +
+                        "<td>Rs. " + item.unit_price.toFixed(2) + "</td>" +
+                        "<td>Rs. " + item.total_price.toFixed(2) + "</td>" +
+                        "<td>" + item.confidence + "%</td>" +
+                        "</tr>";
+                }).join("");
+            }
+
+            if (!data.cart_active) {
+                setCameraLive(false);
+            }
+        } catch (err) {
+            // Silently retry on next tick; a transient network hiccup shouldn't spam the user.
+        }
+    }
+
+    function tickClock() {
+        if (!timeEl) return;
+        const now = new Date();
+        timeEl.textContent = "Session started " + now.toLocaleString();
+    }
+
+    if (startBtn) startBtn.addEventListener("click", startCamera);
+    if (stopBtn) stopBtn.addEventListener("click", stopCamera);
+
+    tickClock();
+    setInterval(tickClock, 60000);
+    setInterval(pollBillStatus, POLL_INTERVAL_MS);
+    pollBillStatus();
+})();

@@ -1,0 +1,102 @@
+"""Admin panel: product management, sales overview, detection logs."""
+from flask import (
+    Blueprint, render_template, request, redirect, url_for, flash,
+    current_app,
+)
+from flask_login import login_required
+
+from app.extensions import db
+from app.models import Product, Bill, ShoppingSession, DetectedProduct, CameraLog, SystemLog
+from app.services import product_service
+
+admin_bp = Blueprint("admin", __name__, url_prefix="/admin")
+
+
+@admin_bp.route("/")
+@login_required
+def admin_home():
+    total_products = Product.query.count()
+    total_sales = db.session.query(db.func.sum(Bill.grand_total)).filter(Bill.is_finalized.is_(True)).scalar() or 0
+    total_sessions = ShoppingSession.query.count()
+    recent_bills = Bill.query.filter_by(is_finalized=True).order_by(Bill.finalized_at.desc()).limit(10).all()
+    return render_template(
+        "admin/admin_dashboard.html",
+        total_products=total_products,
+        total_sales=round(total_sales, 2),
+        total_sessions=total_sessions,
+        recent_bills=recent_bills,
+    )
+
+
+@admin_bp.route("/products")
+@login_required
+def product_list():
+    query = request.args.get("q", "").strip()
+    products = product_service.search_products(query) if query else Product.query.order_by(Product.product_name).all()
+    return render_template("admin/products.html", products=products, query=query)
+
+
+@admin_bp.route("/products/new", methods=["GET", "POST"])
+@login_required
+def product_new():
+    if request.method == "POST":
+        try:
+            image_file = request.files.get("image")
+            filename = product_service.save_product_image(
+                image_file, current_app.config["UPLOAD_FOLDER"], current_app.config["ALLOWED_IMAGE_EXTENSIONS"]
+            )
+            product_service.create_product(request.form, filename)
+            flash("Product added successfully.", "success")
+            return redirect(url_for("admin.product_list"))
+        except ValueError as exc:
+            flash(str(exc), "error")
+        except Exception as exc:
+            flash(f"Could not add product: {exc}", "error")
+
+    return render_template("admin/product_form.html", product=None)
+
+
+@admin_bp.route("/products/<int:product_id>/edit", methods=["GET", "POST"])
+@login_required
+def product_edit(product_id):
+    product = Product.query.get_or_404(product_id)
+    if request.method == "POST":
+        try:
+            image_file = request.files.get("image")
+            filename = product_service.save_product_image(
+                image_file, current_app.config["UPLOAD_FOLDER"], current_app.config["ALLOWED_IMAGE_EXTENSIONS"]
+            )
+            product_service.update_product(product, request.form, filename)
+            flash("Product updated.", "success")
+            return redirect(url_for("admin.product_list"))
+        except ValueError as exc:
+            flash(str(exc), "error")
+
+    return render_template("admin/product_form.html", product=product)
+
+
+@admin_bp.route("/products/<int:product_id>/delete", methods=["POST"])
+@login_required
+def product_delete(product_id):
+    product = Product.query.get_or_404(product_id)
+    product_service.delete_product(product)
+    flash("Product deleted.", "success")
+    return redirect(url_for("admin.product_list"))
+
+
+@admin_bp.route("/sales")
+@login_required
+def sales():
+    bills = Bill.query.filter_by(is_finalized=True).order_by(Bill.finalized_at.desc()).all()
+    return render_template("admin/sales.html", bills=bills)
+
+
+@admin_bp.route("/logs")
+@login_required
+def logs():
+    camera_logs = CameraLog.query.order_by(CameraLog.timestamp.desc()).limit(100).all()
+    system_logs = SystemLog.query.order_by(SystemLog.timestamp.desc()).limit(100).all()
+    detected = DetectedProduct.query.order_by(DetectedProduct.detected_time.desc()).limit(100).all()
+    return render_template(
+        "admin/logs.html", camera_logs=camera_logs, system_logs=system_logs, detected=detected
+    )

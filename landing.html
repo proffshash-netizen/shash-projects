@@ -1,0 +1,17 @@
+"""Small JSON API surface (products list, health check) reusable outside the templates."""
+from flask import Blueprint, jsonify
+
+from app.models import Product
+
+api_bp = Blueprint("api", __name__, url_prefix="/api")
+
+
+@api_bp.route("/health")
+def health():
+    return jsonify({"status": "ok"})
+
+
+@api_bp.route("/products")
+def list_products():
+    products = Product.query.filter_by(is_active=True).all()
+    return jsonify([p.to_dict() for p in products])

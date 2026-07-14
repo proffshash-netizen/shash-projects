@@ -1,0 +1,83 @@
+"""
+OCR module -- reads text printed on product packaging (brand, MRP, expiry,
+package info) using Tesseract OCR via pytesseract.
+
+This is invoked on demand (e.g. an admin "Scan Label" button, or when the
+detector's confidence is too low to trust the class name alone) rather than
+on every single frame, since OCR is comparatively slow.
+"""
+import re
+from typing import Dict, Optional
+
+import cv2
+import numpy as np
+
+from app.utils.logger import get_logger
+
+logger = get_logger(__name__)
+
+MRP_PATTERN = re.compile(r"(?:MRP|Rs\.?|₹)\s*[:\-]?\s*(\d+(?:\.\d{1,2})?)", re.IGNORECASE)
+EXPIRY_PATTERN = re.compile(
+    r"(?:EXP|EXPIRY|USE\s*BY|BEST\s*BEFORE)\s*[:\-]?\s*"
+    r"(\d{1,2}[/\-.]\d{1,2}[/\-.]\d{2,4}|\d{1,2}[/\-]\d{4}|[A-Za-z]{3,9}\s*\d{4})",
+    re.IGNORECASE,
+)
+
+
+class OCRReader:
+    """Wraps pytesseract with grocery-label-specific preprocessing + parsing."""
+
+    def __init__(self, tesseract_cmd: Optional[str] = None):
+        self._available = True
+        try:
+            import pytesseract
+
+            if tesseract_cmd:
+                pytesseract.pytesseract.tesseract_cmd = tesseract_cmd
+            self._pytesseract = pytesseract
+        except Exception as exc:  # pragma: no cover - environment dependent
+            self._available = False
+            self._pytesseract = None
+            logger.warning("pytesseract unavailable (%s); OCR module disabled.", exc)
+
+    @property
+    def is_ready(self) -> bool:
+        return self._available
+
+    @staticmethod
+    def _preprocess(crop: np.ndarray) -> np.ndarray:
+        """Grayscale + adaptive threshold + upscale improves OCR accuracy on
+        small, low-contrast packaging text."""
+        gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+        gray = cv2.resize(gray, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC)
+        gray = cv2.bilateralFilter(gray, 7, 50, 50)
+        thresh = cv2.adaptiveThreshold(
+            gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY, 31, 11
+        )
+        return thresh
+
+    def read_label(self, crop: np.ndarray) -> Dict[str, Optional[str]]:
+        """
+        Run OCR on a cropped product-label image and extract structured
+        fields where possible.
+
+        Returns a dict with keys: raw_text, brand_guess, mrp, expiry_date.
+        """
+        if not self._available:
+            return {"raw_text": "", "brand_guess": None, "mrp": None, "expiry_date": None}
+
+        processed = self._preprocess(crop)
+        raw_text = self._pytesseract.image_to_string(processed)
+
+        mrp_match = MRP_PATTERN.search(raw_text)
+        expiry_match = EXPIRY_PATTERN.search(raw_text)
+
+        lines = [l.strip() for l in raw_text.splitlines() if l.strip()]
+        brand_guess = lines[0] if lines else None
+
+        return {
+            "raw_text": raw_text.strip(),
+            "brand_guess": brand_guess,
+            "mrp": mrp_match.group(1) if mrp_match else None,
+            "expiry_date": expiry_match.group(1) if expiry_match else None,
+        }

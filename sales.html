@@ -1,0 +1,121 @@
+"""User-facing shopping dashboard: live feed, running bill, session controls."""
+from flask import Blueprint, render_template, redirect, url_for, session, jsonify, flash
+from flask_login import login_required, current_user
+
+from app.extensions import db
+from app.models import ShoppingSession, Bill, DetectedProduct
+from app.services import billing_service, receipt_service
+from app.services.session_manager import CartRuntime
+from app.config import Config
+
+dashboard_bp = Blueprint("dashboard", __name__)
+
+
+def _get_active_session():
+    session_id = session.get("active_session_id")
+    if not session_id:
+        return None
+    return ShoppingSession.query.get(session_id)
+
+
+@dashboard_bp.route("/dashboard")
+@login_required
+def dashboard_home():
+    shopping_session = _get_active_session()
+    if shopping_session is None or shopping_session.status != "active":
+        return redirect(url_for("main.welcome"))
+
+    bill = billing_service.get_or_create_bill(shopping_session.id)
+    return render_template(
+        "dashboard.html",
+        shopping_session=shopping_session,
+        bill=bill,
+        cart_active=CartRuntime.is_active(),
+    )
+
+
+@dashboard_bp.route("/dashboard/bill-status")
+@login_required
+def bill_status():
+    """Polled by dashboard.js every ~1.5s to refresh the running bill."""
+    shopping_session = _get_active_session()
+    if shopping_session is None:
+        return jsonify({"error": "no active session"}), 404
+
+    bill = billing_service.get_or_create_bill(shopping_session.id)
+    entries = (
+        DetectedProduct.query.filter_by(session_id=shopping_session.id, is_in_cart=True)
+        .filter(DetectedProduct.quantity > 0)
+        .all()
+    )
+
+    items = []
+    for e in entries:
+        items.append({
+            "tracking_id": e.tracking_id,
+            "product_name": e.product.product_name,
+            "quantity": e.quantity,
+            "unit_price": e.product.selling_price,
+            "total_price": round(e.quantity * e.product.selling_price, 2),
+            "confidence": round(e.confidence * 100, 1),
+        })
+
+    return jsonify({
+        "total_quantity": bill.total_quantity,
+        "total_unique_products": bill.total_unique_products,
+        "subtotal": bill.subtotal,
+        "gst_amount": bill.gst_amount,
+        "grand_total": bill.grand_total,
+        "items": items,
+        "cart_active": CartRuntime.is_active(),
+    })
+
+
+@dashboard_bp.route("/dashboard/end-shopping", methods=["POST"])
+@login_required
+def end_shopping():
+    shopping_session = _get_active_session()
+    if shopping_session is None:
+        return redirect(url_for("main.welcome"))
+
+    CartRuntime.stop_session()
+    billing_service.finalize_bill(shopping_session.id)
+    shopping_session.status = "completed"
+    from datetime import datetime
+    shopping_session.ended_at = datetime.utcnow()
+    db.session.commit()
+
+    return redirect(url_for("dashboard.receipt", session_id=shopping_session.id))
+
+
+@dashboard_bp.route("/dashboard/receipt/<int:session_id>")
+@login_required
+def receipt(session_id):
+    shopping_session = ShoppingSession.query.get_or_404(session_id)
+    bill = Bill.query.filter_by(session_id=session_id).first_or_404()
+    return render_template("receipt.html", shopping_session=shopping_session, bill=bill)
+
+
+@dashboard_bp.route("/dashboard/receipt/<int:session_id>/download")
+@login_required
+def download_receipt(session_id):
+    import os
+    from flask import current_app, send_file
+
+    shopping_session = ShoppingSession.query.get_or_404(session_id)
+    bill = Bill.query.filter_by(session_id=session_id).first_or_404()
+
+    filename = f"receipt_session_{session_id}.pdf"
+    output_path = os.path.join(current_app.config["RECEIPT_FOLDER"], filename)
+
+    receipt_service.generate_receipt_pdf(
+        shopping_session, bill,
+        current_app.config["SHOP_NAME"],
+        current_app.config["SHOP_ADDRESS"],
+        current_app.config["GST_NUMBER_PLACEHOLDER"],
+        output_path,
+    )
+    bill.receipt_path = filename
+    db.session.commit()
+
+    return send_file(output_path, as_attachment=True, download_name=filename)

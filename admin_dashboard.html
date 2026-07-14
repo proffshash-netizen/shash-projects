@@ -1,0 +1,54 @@
+"""Camera control + MJPEG stream endpoint."""
+from flask import Blueprint, Response, jsonify, session
+from flask_login import login_required
+
+from app.extensions import db
+from app.models import CameraLog, ShoppingSession
+from app.services.session_manager import CartRuntime
+
+camera_bp = Blueprint("camera", __name__)
+
+
+@camera_bp.route("/camera/start", methods=["POST"])
+@login_required
+def start_camera():
+    session_id = session.get("active_session_id")
+    shopping_session = ShoppingSession.query.get(session_id) if session_id else None
+    if shopping_session is None:
+        return jsonify({"success": False, "message": "No active shopping session."}), 400
+
+    ok = CartRuntime.start_session(shopping_session.id)
+    event = CameraLog(
+        session_id=shopping_session.id,
+        event_type="started" if ok else "error",
+        message=None if ok else "Failed to open camera device.",
+    )
+    db.session.add(event)
+    db.session.commit()
+
+    if not ok:
+        return jsonify({"success": False, "message": "Could not access the camera. Check permissions/index."}), 500
+
+    return jsonify({"success": True})
+
+
+@camera_bp.route("/camera/stop", methods=["POST"])
+@login_required
+def stop_camera():
+    session_id = session.get("active_session_id")
+    CartRuntime.stop_session()
+    if session_id:
+        db.session.add(CameraLog(session_id=session_id, event_type="stopped"))
+        db.session.commit()
+    return jsonify({"success": True})
+
+
+@camera_bp.route("/camera/feed")
+@login_required
+def camera_feed():
+    if not CartRuntime.is_active():
+        return Response(status=503)
+    return Response(
+        CartRuntime.mjpeg_generator(),
+        mimetype="multipart/x-mixed-replace; boundary=frame",
+    )

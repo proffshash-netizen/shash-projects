@@ -1,0 +1,217 @@
+# Smart Grocery Cart
+
+**AI-powered automatic grocery billing using computer vision — no barcode scanning.**
+
+Place a product in the cart, a camera and a YOLOv8 model recognise it, an
+object tracker makes sure it's counted exactly once, and a running bill
+updates live on a dashboard. End the session and download a PDF invoice.
+
+---
+
+## 1. Architecture
+
+```
+smart-grocery-cart/
+├── app/
+│   ├── __init__.py          # Flask application factory
+│   ├── config.py            # Environment-driven config (SQLite -> Postgres/MySQL swap)
+│   ├── extensions.py        # SQLAlchemy + Flask-Login singletons
+│   ├── models/               # One file per table (User, ShoppingSession, Product, ...)
+│   ├── routes/                # Blueprints: main, dashboard, camera, admin, api
+│   ├── vision/                # YOLOv8 detector wrapper
+│   ├── tracking/              # Custom IOU/centroid multi-object tracker
+│   ├── ocr/                   # Tesseract-based label/MRP/expiry OCR
+│   ├── camera/                 # OpenCV camera capture + MJPEG streaming
+│   ├── services/               # Billing logic, PDF receipts, product CRUD, pipeline glue
+│   ├── database/                # Seed script for a sample product catalogue
+│   └── utils/                   # Logger, validators
+├── templates/                # Jinja2 templates (landing, welcome, dashboard, admin/*)
+├── static/                   # CSS + JS (no build step required)
+├── uploads/products/          # Admin-uploaded product images
+├── receipts/                  # Generated PDF invoices
+├── weights/                    # YOLO model checkpoints (auto-downloaded or custom-trained)
+├── tests/                     # Pytest suite (billing math, tracker identity, models)
+├── main.py                    # `python main.py` entry point
+├── requirements.txt
+├── .env.example
+├── Dockerfile
+└── .gitignore
+```
+
+**Design pattern:** MVC via Flask blueprints (routes = controllers,
+`app/models` = model, `templates` = view), with a `services/` layer for
+business logic so routes stay thin and services are independently
+unit-testable.
+
+### Why these specific technical choices
+
+| Decision | Choice | Why |
+|---|---|---|
+| Web framework | Flask + Jinja + vanilla JS | Simplest clean architecture for a webcam-driven, server-rendered dashboard with a live MJPEG stream — no SPA build step needed. |
+| Detector | **YOLOv8** (Ultralytics) over YOLOv11 | Same Python API for both (`YOLO("yolov8n.pt")` vs `YOLO("yolo11n.pt")` — swapping is a one-line `.env` change), but YOLOv8 currently has the most mature docs/community deployment guides, and `yolov8n.pt` runs in real time on a CPU-only laptop, which matches this project's webcam-demo scope. |
+| Tracker | **Custom IOU + centroid tracker** (not ByteTrack/DeepSORT/BoT-SORT directly) | Those trackers pull in extra heavyweight dependencies (a separate ReID CNN + its own weights for DeepSORT, or a whole extra library for ByteTrack/BoT-SORT) that can't be vendored into a from-scratch generated project. The included tracker (`app/tracking/tracker.py`) implements the same core algorithm ByteTrack/SORT use — Hungarian-algorithm assignment on an IOU cost matrix, plus a disappearance grace period — using only `numpy`. It exposes the same `update(detections) -> tracks` interface, so it's a drop-in replacement point if you later want to wire in a real ByteTrack/DeepSORT/BoT-SORT implementation. |
+| ORM | SQLAlchemy | No raw SQL; swapping SQLite → PostgreSQL/MySQL is a one-line `DATABASE_URL` change. |
+| OCR | Tesseract via `pytesseract` | Free, offline, and good enough for printed packaging text (brand, MRP, expiry). |
+| PDF | ReportLab + `qrcode` | Pure-Python, no external binary required. |
+
+---
+
+## 2. Database schema
+
+All tables live in `app/models/`, one file each, with `SQLAlchemy` primary
+keys, foreign keys, indexes, and `created_at`/`updated_at` timestamps via a
+shared `TimestampMixin`.
+
+- **users** — shoppers (name, optional mobile number)
+- **shopping_sessions** — one row per "Start Scan → End Shopping" run
+- **products** — the catalogue (name, `detection_label` mapped to a YOLO
+  class, MRP, selling price, category, brand, image path, stock)
+- **detected_products** — one row per **tracked physical object**
+  (`tracking_id`) in a session; `quantity` and `is_in_cart` are what drive
+  the running bill up/down
+- **bills** — one row per session with `subtotal`, `gst_amount`,
+  `grand_total`
+- **bill_items** — line items (product, quantity, unit price, total)
+- **camera_logs** — start/stop/error audit trail
+- **system_logs** — generic application event log
+
+### Billing formula
+
+```
+line_total  = quantity × unit_price
+grand_total = Σ(line_total for every product) + gst_amount
+```
+
+Worked example from the spec: Milk (Rs. 40) detected 3 times → total
+Rs. 120. Remove one → quantity 2 → total Rs. 80. This exact scenario is
+covered by `tests/test_billing.py::test_three_units_then_remove_one`.
+
+---
+
+## 3. Installation
+
+### Prerequisites
+- Python 3.10+
+- A webcam (laptop or external/USB)
+- [Tesseract OCR](https://github.com/tesseract-ocr/tesseract) installed on
+  the OS (only needed for the OCR module)
+
+### Steps
+
+```bash
+# 1. Clone / unzip the project, then enter it
+cd smart-grocery-cart
+
+# 2. Create a virtual environment
+python3 -m venv venv
+source venv/bin/activate        # Windows: venv\Scripts\activate
+
+# 3. Install dependencies
+pip install -r requirements.txt
+
+# 4. Configure environment
+cp .env.example .env
+# edit .env if needed (camera index, thresholds, etc.)
+
+# 5. Seed a sample product catalogue
+python -m app.database.seed
+
+# 6. Run the app
+python main.py
+```
+
+Visit **http://localhost:5000**.
+
+The first time the app runs, `ultralytics` will automatically download the
+`yolov8n.pt` checkpoint (a few MB) into the `weights/` folder if it isn't
+already there — this requires an internet connection on first launch only.
+
+### Docker
+
+```bash
+docker build -t smart-grocery-cart .
+docker run -p 5000:5000 --device=/dev/video0 smart-grocery-cart
+```
+
+(`--device=/dev/video0` passes the host webcam through on Linux; camera
+passthrough on macOS/Windows containers is not supported by Docker and
+needs a different approach, e.g. running natively on the host.)
+
+---
+
+## 4. Using the app
+
+1. **Landing page** → "Start Scanning"
+2. **Welcome page** → enter your name, optional mobile number, and a
+   session name (e.g. "Weekend Purchase")
+3. **Dashboard** → click **Start Scan** to open the webcam feed. Place
+   products in front of the camera — detected items appear in the table
+   and the running bill updates every ~1.5 seconds.
+4. Remove a product from view and its quantity/line total drops
+   automatically; put it back and it comes right back.
+5. Click **End Shopping & Get Receipt** to finalize the bill and view/
+   download a PDF invoice.
+
+### Admin panel — `/admin`
+- **Products**: add/edit/delete products, upload images, set MRP/selling
+  price/category/brand, and set the `detection_label` that maps a YOLO
+  class name to this catalogue entry.
+- **Sales**: view all finalized bills.
+- **Detection Logs**: raw tracked-object and camera event history.
+
+---
+
+## 5. Training a custom grocery model
+
+The demo ships pointed at COCO-pretrained `yolov8n.pt`, so it recognises
+COCO classes (banana, apple, bottle, cup, etc. — see the sample catalogue
+in `app/database/seed.py`). For real grocery SKUs (a specific milk carton,
+a specific cereal box, etc.) you'll want to fine-tune YOLOv8 on your own
+labeled photos:
+
+```bash
+# 1. Label ~100-300 photos per SKU (e.g. with Roboflow or LabelImg) in
+#    YOLO format, and write a data.yaml describing your classes.
+# 2. Fine-tune:
+yolo detect train data=data.yaml model=yolov8n.pt epochs=100 imgsz=640
+
+# 3. Copy the resulting weights and point the app at them:
+cp runs/detect/train/weights/best.pt weights/best.pt
+# in .env:  YOLO_MODEL_PATH=weights/best.pt
+
+# 4. In the Admin Panel, set each product's `detection_label` to match
+#    the class names you trained (e.g. "milk_packet_500ml").
+```
+
+---
+
+## 6. Running tests
+
+```bash
+pytest -v
+```
+
+Covers: billing math (add/remove/re-add items, multi-product aggregation),
+tracker identity-preservation and disappearance handling, and model
+relationships/constraints.
+
+---
+
+## 7. Known limitations & honest notes
+
+- The bundled `yolov8n.pt` is a **general-purpose COCO model**, not a
+  grocery-specific one — it will recognise `banana`/`bottle`/`cup`-style
+  objects out of the box, but a real deployment needs the custom-training
+  step above for actual packaged SKUs.
+- The tracker is a lightweight IOU/centroid design chosen for zero extra
+  heavyweight dependencies (see table above) — it works well for a single
+  cart with a top-down or front-facing camera and moderate object density,
+  but a very cluttered cart with many overlapping items would benefit from
+  a full ByteTrack/DeepSORT integration.
+- OCR is triggered on-demand rather than every frame (it's comparatively
+  slow); wiring it into a specific UI action (e.g. an "Read Label" button)
+  is a good next step for a hackathon polish pass.
+- This reference implementation assumes **one physical cart/camera at a
+  time** (`app/services/session_manager.py`); scaling to many simultaneous
+  carts means keying that runtime state by cart hardware ID instead of a
+  single process-wide singleton.
